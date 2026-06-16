@@ -16,6 +16,7 @@ import os
 import json
 import time
 import threading
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -37,8 +38,20 @@ class Engine:
         self.chat_enabled = os.environ.get("CHAT_ENABLED", "false").lower() == "true"
         self.lookback_days = int(os.environ.get("POLL_LOOKBACK_DAYS", "15"))
 
-        self.data_dir = Path(os.environ.get("DATA_DIR", "./data"))
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        # Resolve a writable data dir. If DATA_DIR is unset or points at a
+        # non-writable path (e.g. /var/data on Render free tier with no disk),
+        # fall back to a temp dir so the app ALWAYS boots.
+        requested = os.environ.get("DATA_DIR", "").strip() or "./data"
+        self.data_dir = Path(requested)
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            # confirm writable
+            _probe = self.data_dir / ".write_test"
+            _probe.write_text("ok", encoding="utf-8")
+            _probe.unlink()
+        except Exception:
+            self.data_dir = Path(tempfile.gettempdir()) / "shopee_fulfill_data"
+            self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.client = ShopeeClient(
             partner_id=self.partner_id or 0,
