@@ -1,0 +1,33 @@
+# Render Blueprint — one-click deploy config.
+# After connecting the repo, Render reads this. Set the secret env vars
+# (PARTNER_ID, PARTNER_KEY, etc.) in the Render dashboard, not here.
+services:
+  - type: web
+    name: shopee-auto-fulfill
+    runtime: python
+    plan: starter          # $7/mo — no idle spin-down, persistent. Use 'free' to trial.
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn webapp.app:app --bind 0.0.0.0:$PORT --timeout 120
+    envVars:
+      - key: SHOPEE_ENV
+        value: sandbox
+      - key: DRY_RUN
+        value: "true"
+      - key: CHAT_ENABLED
+        value: "false"
+      - key: POLL_LOOKBACK_DAYS
+        value: "15"
+      - key: DATA_DIR
+        value: /var/data
+      - key: PARTNER_ID
+        sync: false        # set in dashboard
+      - key: PARTNER_KEY
+        sync: false        # set in dashboard
+      - key: REDIRECT_URL
+        sync: false        # set in dashboard (your onrender URL + /shopee/callback)
+      - key: RUN_KEY
+        sync: false        # set in dashboard (secret for cron)
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1

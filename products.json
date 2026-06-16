@@ -1,0 +1,4 @@
+{
+  "_default": "https://drive.google.com/your-fallback-folder",
+  "_note": "Sandbox test placeholder. Real product->content mapping comes later (and chat delivery only fires after Chat API whitelist + CHAT_ENABLED=true). Ship testing does NOT need this."
+}
