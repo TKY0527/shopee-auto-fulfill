@@ -27,6 +27,12 @@ services:
         sync: false        # set in dashboard (your onrender URL + /shopee/callback)
       - key: RUN_KEY
         sync: false        # set in dashboard (secret for cron)
+      - key: DASHBOARD_PASSWORD
+        sync: false        # web dashboard login password
+      - key: SECRET_KEY
+        generateValue: true  # Render auto-generates a random session key
+      - key: LOW_STOCK_THRESHOLD
+        value: "20"
     disk:
       name: data
       mountPath: /var/data

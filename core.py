@@ -3,13 +3,11 @@
 Fulfillment engine: poll READY_TO_SHIP orders, deliver content via chat,
 ship via non_integrated channel. Per-shop tokens with auto-refresh.
 
-Today's scope (sandbox): order -> ship works end to end.
-Chat delivery (send_*) is wired but only fires when CHAT_ENABLED=true
-(flip on after the Chat API whitelist is approved).
+Data lives in SQLite (db.py): orders log (revenue/buyer/status) + stock pool.
+Tokens persist as a small JSON under DATA_DIR.
 
-Token / state persistence is file-based under DATA_DIR. On Render's free
-tier the disk is ephemeral (lost on restart) — fine for sandbox testing;
-for production, point DATA_DIR at a Render persistent disk or move to a DB.
+Chat delivery fires only when CHAT_ENABLED=true (flip on after Chat API
+whitelist approval). Until then, order->ship still works.
 """
 
 import os
@@ -19,7 +17,9 @@ import threading
 import tempfile
 import unicodedata
 from pathlib import Path
+from datetime import datetime
 
+import db
 from shopee_client import ShopeeClient, ShopeeError
 
 
@@ -38,20 +38,17 @@ class Engine:
         self.chat_enabled = os.environ.get("CHAT_ENABLED", "false").lower() == "true"
         self.lookback_days = int(os.environ.get("POLL_LOOKBACK_DAYS", "15"))
 
-        # Resolve a writable data dir. If DATA_DIR is unset or points at a
-        # non-writable path (e.g. /var/data on Render free tier with no disk),
-        # fall back to a temp dir so the app ALWAYS boots.
+        # Writable data dir (persistent disk on Render Starter; temp fallback)
         requested = os.environ.get("DATA_DIR", "").strip() or "./data"
         self.data_dir = Path(requested)
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            # confirm writable
-            _probe = self.data_dir / ".write_test"
-            _probe.write_text("ok", encoding="utf-8")
-            _probe.unlink()
+            probe = self.data_dir / ".w"; probe.write_text("ok", encoding="utf-8"); probe.unlink()
         except Exception:
             self.data_dir = Path(tempfile.gettempdir()) / "shopee_fulfill_data"
             self.data_dir.mkdir(parents=True, exist_ok=True)
+
+        db.init_db()
 
         self.client = ShopeeClient(
             partner_id=self.partner_id or 0,
@@ -61,17 +58,13 @@ class Engine:
         )
 
         self._lock = threading.RLock()
-        self.tokens = self._load("tokens.json", {})        # shop_id -> {access_token, refresh_token, expire_at}
-        self.delivered = set(self._load("delivered.json", []))  # order_sn already messaged
-        self.processed = set(self._load("processed.json", []))  # order_sn already shipped
-        self.products = self._load_products()
+        self.tokens = self._load("tokens.json", {})
         self.last_error = ""
         self.stats = {"fulfilled": 0, "skipped": 0, "errors": 0, "last_run": None}
-        self.activity = []  # recent log lines (capped)
+        self.activity = []
 
-    # ---------- persistence ----------
-    def _path(self, name):
-        return self.data_dir / name
+    # ---------- token persistence ----------
+    def _path(self, name): return self.data_dir / name
 
     def _load(self, name, default):
         try:
@@ -90,25 +83,6 @@ class Engine:
         except Exception as e:
             self._log(f"save {name} failed: {e}")
 
-    def _load_products(self):
-        # PRODUCTS_JSON env (inline) takes priority, else products.json file.
-        raw = os.environ.get("PRODUCTS_JSON", "").strip()
-        if raw:
-            try:
-                return json.loads(raw)
-            except Exception:
-                pass
-        return self._load_file_products()
-
-    def _load_file_products(self):
-        try:
-            p = Path("products.json")
-            if p.exists():
-                return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        return {}
-
     def _log(self, msg):
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         self.activity.insert(0, line)
@@ -116,36 +90,28 @@ class Engine:
         print(line, flush=True)
 
     # ---------- connection / tokens ----------
-    def connected_shops(self):
-        return list(self.tokens.keys())
-
-    def is_connected(self):
-        return bool(self.tokens)
+    def connected_shops(self): return list(self.tokens.keys())
+    def is_connected(self): return bool(self.tokens)
 
     def save_shop_token(self, shop_id, token_resp):
-        """Store tokens for a shop after get_token / refresh."""
         with self._lock:
             self.tokens[str(shop_id)] = {
                 "access_token": token_resp.get("access_token", ""),
                 "refresh_token": token_resp.get("refresh_token", ""),
-                "expire_at": int(time.time()) + int(token_resp.get("expire_in", 14400)) - 300,  # 5 min safety
+                "expire_at": int(time.time()) + int(token_resp.get("expire_in", 14400)) - 300,
             }
             self._save("tokens.json", self.tokens)
         self._log(f"token saved for shop {shop_id}")
 
     def _valid_access_token(self, shop_id):
-        """Return a non-expired access token, refreshing (and rotating the
-        refresh token) if needed. None if the shop isn't connected."""
         with self._lock:
             t = self.tokens.get(str(shop_id))
             if not t:
                 return None
             if int(time.time()) < t.get("expire_at", 0):
                 return t["access_token"]
-            # expired -> refresh
             try:
                 resp = self.client.refresh_token(t["refresh_token"], shop_id)
-                # rotation: persist the NEW refresh_token
                 self.save_shop_token(shop_id, resp)
                 return self.tokens[str(shop_id)]["access_token"]
             except ShopeeError as e:
@@ -153,41 +119,25 @@ class Engine:
                 self.last_error = f"refresh shop {shop_id}: {e}"
                 return None
 
-    # ---------- product matching ----------
-    def content_for_item(self, item):
-        """Resolve the chat content (link/credentials) for one order item.
-        Tries SKU, exact name, then normalized-name contains. Returns str or None."""
-        name = item.get("item_name", "")
-        sku = item.get("item_sku", "") or item.get("model_sku", "")
-        if sku and sku in self.products:
-            return self._fmt(self.products[sku])
-        if name in self.products:
-            return self._fmt(self.products[name])
-        n = _norm(name)
-        for key, val in self.products.items():
-            if key.startswith("_"):
-                continue
-            if _norm(key) and _norm(key) in n:
-                return self._fmt(val)
-        return self.products.get("_default")
-
-    def _fmt(self, val):
-        if isinstance(val, list):
-            return "\n".join(str(v) for v in val)
-        return str(val)
+    # ---------- keyword matching (against DB stock keywords) ----------
+    def match_keyword(self, item_name):
+        """Find which stock keyword matches this product name (NFKD substring)."""
+        n = _norm(item_name)
+        for kw in db.all_keywords():
+            if kw and _norm(kw) in n:
+                return kw
+        return None
 
     # ---------- main loop ----------
     def poll_once(self, shop_id=None, limit=None, only=None):
-        """Process one batch. shop_id=None -> all connected shops."""
         shops = [str(shop_id)] if shop_id else self.connected_shops()
         if not shops:
             self.last_error = "no connected shops — authorize at /connect"
             self._log(self.last_error)
             return {"fulfilled": 0, "skipped": 0, "errors": 0, "detail": "not connected"}
-
         run = {"fulfilled": 0, "skipped": 0, "errors": 0, "shops": {}}
         for sid in shops:
-            run["shops"][sid] = self._poll_shop(sid, limit=limit, only=only, agg=run)
+            run["shops"][sid] = self._poll_shop(sid, limit, only, run)
         self.stats["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
         for k in ("fulfilled", "skipped", "errors"):
             self.stats[k] += run[k]
@@ -199,12 +149,8 @@ class Engine:
             agg["errors"] += 1
             return {"error": "no valid token"}
         try:
-            if only:
-                order_sns = [only]
-            else:
-                order_sns = self.client.get_order_list(
-                    token, shop_id, "READY_TO_SHIP", self.lookback_days
-                )
+            order_sns = [only] if only else self.client.get_order_list(
+                token, shop_id, "READY_TO_SHIP", self.lookback_days)
             if limit:
                 order_sns = order_sns[:limit]
             self._log(f"shop {shop_id}: {len(order_sns)} READY_TO_SHIP")
@@ -220,7 +166,7 @@ class Engine:
                     res["errors"] += 1; agg["errors"] += 1
                     self.last_error = f"{sn}: {e}"
                     self._log(f"  ERROR {sn}: {e}")
-                time.sleep(1.5)  # throttle to avoid rate-limit
+                time.sleep(1.5)
             return res
         except ShopeeError as e:
             agg["errors"] += 1
@@ -229,59 +175,71 @@ class Engine:
             return {"error": str(e)}
 
     def handle_order(self, shop_id, order_sn, token):
-        if order_sn in self.processed:
+        if db.order_exists(order_sn):
             return "already"
 
-        detail_list = self.client.get_order_detail(token, shop_id, [order_sn])
-        if not detail_list:
+        detail = self.client.get_order_detail(token, shop_id, [order_sn])
+        if not detail:
             self._log(f"  {order_sn}: no detail")
             return "skipped"
-        order = detail_list[0]
+        order = detail[0]
         buyer_id = order.get("buyer_user_id")
+        buyer_name = order.get("buyer_username", "")
         items = order.get("item_list", [])
+        amount = order.get("total_amount", 0) or 0
+        item_names = " + ".join(it.get("item_name", "")[:40] for it in items)
 
-        # ----- deliver content via chat (only if enabled + not already delivered) -----
-        if self.chat_enabled and order_sn not in self.delivered and buyer_id:
-            blocks = []
-            for it in items:
-                c = self.content_for_item(it)
-                if c:
-                    blocks.append(f"{it.get('item_name','')[:50]}\n{c}")
-            if blocks:
-                msg = ("Here is your product:\n\n" + "\n\n".join(blocks) +
-                       f"\n\nThank you for your purchase!\n(Order #{order_sn})")
-                if self.dry_run:
-                    self._log(f"  DRY: would chat buyer {buyer_id} for {order_sn} ({len(blocks)} item)")
+        # ----- match keywords + pull stock cards -----
+        matched_kws, contents = [], []
+        for it in items:
+            kw = self.match_keyword(it.get("item_name", ""))
+            if not kw:
+                continue
+            matched_kws.append(kw)
+            if self.chat_enabled:
+                card = db.take_card(kw)
+                if card:
+                    contents.append((it.get("item_name", "")[:40], card))
                 else:
-                    self.client.send_order_message(token, shop_id, buyer_id, order_sn)
-                    time.sleep(0.5)
-                    self.client.send_message(token, shop_id, buyer_id, msg)
-                # mark delivered immediately (before ship) so a ship failure
-                # never re-triggers a duplicate chat
-                self.delivered.add(order_sn)
-                self._save("delivered.json", list(self.delivered))
+                    self._log(f"  ⚠ {order_sn}: '{kw}' pool EMPTY")
 
-        # ----- ship (the autoship core — works in sandbox today) -----
+        # ----- deliver via chat (only if enabled) -----
+        if self.chat_enabled and contents and buyer_id:
+            msg = ("Here is your product:\n\n" +
+                   "\n\n".join(f"{n}\n{c}" for n, c in contents) +
+                   f"\n\nThank you for your purchase!\n(Order #{order_sn})")
+            if self.dry_run:
+                self._log(f"  DRY: would chat buyer {buyer_id} ({len(contents)} card)")
+            else:
+                self.client.send_order_message(token, shop_id, buyer_id, order_sn)
+                time.sleep(0.5)
+                self.client.send_message(token, shop_id, buyer_id, msg)
+            for _, card in contents:
+                db.mark_card_order(card, order_sn)
+
+        # ----- ship via non_integrated -----
         param = self.client.get_shipping_parameter(token, shop_id, order_sn)
         info = param.get("info_needed", {})
         if "non_integrated" not in info:
             self._log(f"  {order_sn}: non_integrated not offered — info={list(info.keys())}")
+            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
+                            "+".join(matched_kws), amount, "skipped")
             return "skipped"
 
         if self.dry_run:
-            self._log(f"  DRY: would ship {order_sn} (non_integrated, needs={info.get('non_integrated')})")
+            self._log(f"  DRY: would ship {order_sn} (amount={amount})")
+            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
+                            "+".join(matched_kws), amount, "dry")
             return "fulfilled"
 
-        # If Shopee wants a tracking_no for non_integrated, any string works for virtual goods
         needs = info.get("non_integrated", []) or []
         tn = f"VG{int(time.time())}" if any("track" in str(x).lower() for x in needs) else ""
         self.client.ship_order(token, shop_id, order_sn, tracking_number=tn)
-        self.processed.add(order_sn)
-        self._save("processed.json", list(self.processed))
-        self._log(f"  SHIPPED {order_sn}")
+        db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
+                        "+".join(matched_kws), amount, "shipped")
+        self._log(f"  SHIPPED {order_sn} (amount={amount})")
         return "fulfilled"
 
-    # ---------- diagnostics ----------
     def diag(self):
         return {
             "connected": self.is_connected(),
@@ -289,7 +247,6 @@ class Engine:
             "env": self.env,
             "mode": "DRY_RUN" if self.dry_run else "LIVE",
             "chat_enabled": self.chat_enabled,
-            "products": len(self.products),
             "stats": self.stats,
             "last_error": self.last_error,
         }
