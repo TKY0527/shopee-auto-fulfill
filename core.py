@@ -175,9 +175,6 @@ class Engine:
             return {"error": str(e)}
 
     def handle_order(self, shop_id, order_sn, token):
-        if db.order_exists(order_sn):
-            return "already"
-
         detail = self.client.get_order_detail(token, shop_id, [order_sn])
         if not detail:
             self._log(f"  {order_sn}: no detail")
@@ -186,10 +183,27 @@ class Engine:
         buyer_id = order.get("buyer_user_id")
         buyer_name = order.get("buyer_username", "")
         items = order.get("item_list", [])
-        amount = order.get("total_amount", 0) or 0
+        buyer_paid = order.get("total_amount", 0) or 0
+
+        # buyer / address (may be masked depending on data-access tier)
+        addr = order.get("recipient_address", {}) or {}
+        phone = addr.get("phone", "")
+        full_addr = addr.get("full_address", "")
+
+        # gift detection: any zero-priced item, or item name flagged "gift"
+        def _price(it):
+            return it.get("model_discounted_price", it.get("item_price", 0)) or 0
+        has_gift = "Yes" if any(_price(it) == 0 or "gift" in _norm(it.get("item_name", ""))
+                                for it in items) else "No"
         item_names = " + ".join(it.get("item_name", "")[:40] for it in items)
 
-        # ----- match keywords + pull stock cards -----
+        # dedup — record as duplicate so it shows on the Orders page
+        if db.order_exists(order_sn):
+            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
+                            "", buyer_paid, 0, "duplicate", has_gift, phone, full_addr)
+            return "already"
+
+        # ----- match keywords (alias-aware) + pull stock content -----
         matched_kws, contents = [], []
         for it in items:
             kw = self.match_keyword(it.get("item_name", ""))
@@ -197,7 +211,7 @@ class Engine:
                 continue
             matched_kws.append(kw)
             if self.chat_enabled:
-                card = db.take_card(kw)
+                card = db.take_content(kw)   # pool decrement OR unlimited message OR alias->master
                 if card:
                     contents.append((it.get("item_name", "")[:40], card))
                 else:
@@ -209,7 +223,7 @@ class Engine:
                    "\n\n".join(f"{n}\n{c}" for n, c in contents) +
                    f"\n\nThank you for your purchase!\n(Order #{order_sn})")
             if self.dry_run:
-                self._log(f"  DRY: would chat buyer {buyer_id} ({len(contents)} card)")
+                self._log(f"  DRY: would chat buyer {buyer_id} ({len(contents)} item)")
             else:
                 self.client.send_order_message(token, shop_id, buyer_id, order_sn)
                 time.sleep(0.5)
@@ -217,27 +231,38 @@ class Engine:
             for _, card in contents:
                 db.mark_card_order(card, order_sn)
 
+        # ----- estimated income (escrow, best-effort) -----
+        est_income = 0
+        try:
+            esc = self.client.get_escrow_detail(token, shop_id, order_sn)
+            oi = esc.get("order_income", {}) if isinstance(esc, dict) else {}
+            est_income = oi.get("escrow_amount", esc.get("escrow_amount", 0)) or 0
+        except Exception:
+            pass
+
+        kw_str = "+".join(matched_kws)
+
         # ----- ship via non_integrated -----
         param = self.client.get_shipping_parameter(token, shop_id, order_sn)
         info = param.get("info_needed", {})
         if "non_integrated" not in info:
             self._log(f"  {order_sn}: non_integrated not offered — info={list(info.keys())}")
-            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
-                            "+".join(matched_kws), amount, "skipped")
+            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names, kw_str,
+                            buyer_paid, est_income, "skipped", has_gift, phone, full_addr)
             return "skipped"
 
         if self.dry_run:
-            self._log(f"  DRY: would ship {order_sn} (amount={amount})")
-            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
-                            "+".join(matched_kws), amount, "dry")
+            self._log(f"  DRY: would ship {order_sn} (paid={buyer_paid})")
+            db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names, kw_str,
+                            buyer_paid, est_income, "dry", has_gift, phone, full_addr)
             return "fulfilled"
 
         needs = info.get("non_integrated", []) or []
         tn = f"VG{int(time.time())}" if any("track" in str(x).lower() for x in needs) else ""
         self.client.ship_order(token, shop_id, order_sn, tracking_number=tn)
-        db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names,
-                        "+".join(matched_kws), amount, "shipped")
-        self._log(f"  SHIPPED {order_sn} (amount={amount})")
+        db.record_order(order_sn, shop_id, buyer_id, buyer_name, item_names, kw_str,
+                        buyer_paid, est_income, "shipped", has_gift, phone, full_addr)
+        self._log(f"  SHIPPED {order_sn} (paid={buyer_paid})")
         return "fulfilled"
 
     def diag(self):

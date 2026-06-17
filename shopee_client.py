@@ -181,6 +181,19 @@ class ShopeeClient:
         data = self._get(path, q)
         return data.get("response", {}).get("order_list", [])
 
+    # ---------- Payment / income ----------
+    def get_escrow_detail(self, access_token, shop_id, order_sn):
+        """Seller's escrow (net income) breakdown for an order.
+        Returns {} on any error (escrow may not exist until order is paid/escrowed)."""
+        path = "/api/v2/payment/get_escrow_detail"
+        q = self._shop_params(path, access_token, shop_id)
+        q["order_sn"] = order_sn
+        try:
+            data = self._get(path, q)
+            return data.get("response", {}) or {}
+        except ShopeeError:
+            return {}
+
     # ---------- Logistics ----------
     def get_shipping_parameter(self, access_token, shop_id, order_sn, package_number=None):
         """Ask Shopee which shipping fields this order needs.
