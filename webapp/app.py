@@ -88,7 +88,7 @@ CSS = """
 
 NAV = """
 <div class="top"><b>🛍 Shopee Fulfill</b>
- <a href="/">Dashboard</a><a href="/orders">Orders</a><a href="/stock">Stock</a>
+ <a href="/">Dashboard</a><a href="/orders">Orders</a><a href="/stock">Stock</a><a href="/shops">Shops</a>
  <span class="sp"></span>
  <span style="opacity:.85">{{ mode }} · {{ env }} · {{ 'connected' if conn else 'NOT connected' }}</span>
  <a href="/logout">Logout</a></div>
@@ -426,6 +426,52 @@ def stock_del():
     if kw:
         db.delete_keyword(kw)
     return redirect(url_for("stock"))
+
+
+# ---------------- shops (authorize / manage) ----------------
+@app.route("/shops")
+@login_required
+def shops():
+    rows = engine.shops_status()
+    for r in rows:
+        r["label"] = shop_label(r["shop_id"])
+    return render_template_string(CSS + nav() + """
+      <div class="wrap">
+        <h2>Shops</h2>
+        <div class="panel">
+          <b>Authorize a new shop</b>
+          <p class="mut">Opens Shopee's consent page. Log in with that shop's seller
+             account and approve — the token is stored automatically. ({{ env }} environment)</p>
+          <a class="qr" style="background:#5b2e8c;color:#fff;border:0;padding:9px 16px"
+             href="/connect">➕ Authorize a shop</a>
+        </div>
+
+        <table>
+          <tr><th>Shop</th><th>Token</th><th>Expires in</th><th>Auto-refresh</th><th></th></tr>
+          {% for r in rows %}
+          <tr>
+            <td>{{ r.label }}</td>
+            <td><span class="pill {{ 'ship' if r.valid else 'err' }}">{{ 'valid' if r.valid else 'expired' }}</span></td>
+            <td class="mut">{{ r.expires_in_min }} min</td>
+            <td class="mut">{{ 'yes' if r.has_refresh else 'no' }}</td>
+            <td><form method="post" action="/shops/disconnect" onsubmit="return confirm('Disconnect {{ r.label }}?')">
+                <input type="hidden" name="shop_id" value="{{ r.shop_id }}">
+                <button class="btn2" style="padding:4px 10px">Disconnect</button></form></td>
+          </tr>
+          {% else %}<tr><td colspan=5 class="mut">No shops connected yet — click Authorize above.</td></tr>{% endfor %}
+        </table>
+        <p class="mut" style="margin-top:10px">Access tokens last 4h and auto-refresh.
+           Shop authorization itself expires after up to 365 days — re-authorize here when it does.</p>
+      </div>""", rows=rows, env=engine.env)
+
+
+@app.route("/shops/disconnect", methods=["POST"])
+@login_required
+def shops_disconnect():
+    sid = request.form.get("shop_id", "").strip()
+    if sid:
+        engine.remove_shop(sid)
+    return redirect(url_for("shops"))
 
 
 # ---------------- ops ----------------

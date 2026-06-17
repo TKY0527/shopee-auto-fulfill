@@ -93,6 +93,29 @@ class Engine:
     def connected_shops(self): return list(self.tokens.keys())
     def is_connected(self): return bool(self.tokens)
 
+    def shops_status(self):
+        """Per-shop token status for the Shops page."""
+        now = int(time.time())
+        out = []
+        for sid, t in self.tokens.items():
+            exp = t.get("expire_at", 0)
+            out.append({
+                "shop_id": sid,
+                "valid": now < exp,
+                "expires_in_min": max(0, (exp - now) // 60),
+                "has_refresh": bool(t.get("refresh_token")),
+            })
+        return out
+
+    def remove_shop(self, shop_id):
+        with self._lock:
+            if str(shop_id) in self.tokens:
+                self.tokens.pop(str(shop_id), None)
+                self._save("tokens.json", self.tokens)
+                self._log(f"disconnected shop {shop_id}")
+                return True
+        return False
+
     def save_shop_token(self, shop_id, token_resp):
         with self._lock:
             self.tokens[str(shop_id)] = {
